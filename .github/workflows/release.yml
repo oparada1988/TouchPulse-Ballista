@@ -1,0 +1,53 @@
+name: Build & Release Native Ballista Plugin
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux-x86_64:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run tests
+        run: cargo test
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Package Ballista plugin zip
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          if [[ "$GITHUB_REF_TYPE" != "tag" ]]; then
+            VERSION="$(python3 -c "import json; print(json.load(open('manifest.json'))['version'])")"
+          fi
+          mkdir -p pkg/com_oparada_TouchBarInfo/bin/linux-x86_64 pkg/com_oparada_TouchBarInfo/assets/weather-icons
+          cp manifest.json LICENSE README.md pkg/com_oparada_TouchBarInfo/
+          cp target/release/ballista-touchpulse pkg/com_oparada_TouchBarInfo/bin/linux-x86_64/ballista-touchpulse
+          chmod +x pkg/com_oparada_TouchBarInfo/bin/linux-x86_64/ballista-touchpulse
+          if compgen -G "assets/*.png" > /dev/null || compgen -G "assets/*.svg" > /dev/null; then
+            cp assets/*.png assets/*.svg pkg/com_oparada_TouchBarInfo/assets/ 2>/dev/null || true
+          fi
+          if [ -f "assets/Attribution.txt" ]; then
+            cp assets/Attribution.txt pkg/com_oparada_TouchBarInfo/assets/
+          fi
+          if compgen -G "assets/weather-icons/*.png" > /dev/null; then
+            cp assets/weather-icons/*.png pkg/com_oparada_TouchBarInfo/assets/weather-icons/
+          fi
+          (cd pkg && zip -r "../TouchPulse-Ballista-v${VERSION}.zip" com_oparada_TouchBarInfo)
+
+      - name: Upload Release Asset
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: TouchPulse-Ballista-*.zip

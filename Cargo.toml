@@ -1,0 +1,31 @@
+[package]
+name = "ballista-touchpulse"
+version = "2.0.0"
+edition = "2024"
+description = "Native Rust panoramic Touch Strip dashboard for Ballista on Elgato Stream Deck + and Stream Deck + XL with transparent wallpaper compositing, 10 modular widgets, live media visualizer, and full hardware dial control"
+authors = ["oparada1988"]
+license = "GPL-3.0-or-later"
+repository = "https://github.com/oparada1988/TouchPulse-Ballista"
+
+[[bin]]
+name = "ballista-touchpulse"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1.43", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "io-std", "process"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+tiny-skia = "0.11"
+ab_glyph = "0.2"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+chrono-tz = "0.10"
+zbus = { version = "5", default-features = false, features = ["tokio"] }
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

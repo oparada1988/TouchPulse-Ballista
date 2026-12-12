@@ -1,0 +1,42 @@
+{
+  "id": "com_oparada_TouchBarInfo",
+  "name": "TouchPulse",
+  "version": "2.0.0",
+  "author": "oparada1988",
+  "license": "GPL-3.0-or-later",
+  "runtime": "ballista",
+  "min_ballista_version": "0.1.18",
+  "repository": "https://github.com/oparada1988/TouchPulse-Ballista",
+  "entrypoint": {
+    "linux-x86_64": "bin/linux-x86_64/ballista-touchpulse",
+    "linux-aarch64": "bin/linux-aarch64/ballista-touchpulse"
+  },
+  "icon": "assets/icon.png",
+  "thumbnail": "assets/thumbnail.png",
+  "short_description": "Native Rust modular panoramic Touch Strip dashboard with transparent wallpaper compositing, live system monitors, media visualizer, weather, and clocks.",
+  "description": "High-performance native Rust modular information dashboard for the Stream Deck + (800x100) and Stream Deck + XL (1200x100) Touch Strip in Ballista.\n\nRenders every widget onto a fully transparent RGBA overlay so Ballista's static and animated Touch Strip wallpapers shine cleanly underneath. Mix, match, and stack CPU, RAM, Disk, Network graphs, MPRIS2 Media Player with live Stepped Bars / Wave Curves equalizers, Open-Meteo Weather, World Clock (Digital & Analog), Stacked Date & Time, and standalone Date / Time widgets across three proportional sections with full rotary dial and touchscreen control.",
+  "tags": [
+    "Touch Strip",
+    "System",
+    "Media",
+    "Weather",
+    "Clock",
+    "Visualizer",
+    "Stream Deck +",
+    "Native Rust"
+  ],
+  "surfaces": [
+    "touch_strip"
+  ],
+  "actions": [
+    {
+      "id": "com_oparada_TouchBarInfo::TouchBarInfoAction",
+      "name": "TouchPulse",
+      "description": "Full-width transparent Touch Strip dashboard with 3 proportional sections, 10 modular widgets, live media visualizer, and full rotary dial control",
+      "icon": "assets/touchpulse-symbolic.svg",
+      "surfaces": [
+        "touch_strip"
+      ]
+    }
+  ]
+}
