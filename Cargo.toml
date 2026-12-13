@@ -1,6 +1,6 @@
 [package]
 name = "ballista-touchpulse"
-version = "2.0.1"
+version = "2.0.2"
 edition = "2024"
 description = "Native Rust panoramic Touch Strip dashboard for Ballista on Elgato Stream Deck + and Stream Deck + XL with transparent wallpaper compositing, 10 modular widgets, live media visualizer, and full hardware dial control"
 authors = ["oparada1988"]

@@ -184,6 +184,7 @@ pub struct MprisStore {
     pub bus_players: Vec<BusPlayerInfo>,
     pub available_players: Vec<(String, String)>,
     pub last_active_bus: Option<String>,
+    pub unresponsive_until: HashMap<String, Instant>,
     pub art_raw_cache: HashMap<String, image::RgbaImage>,
     pub art_in_flight: HashSet<String>,
     pub art_failed_at: HashMap<String, Instant>,
@@ -201,6 +202,10 @@ impl MprisStore {
     }
 
     pub fn update_bus_players(&mut self, players: Vec<BusPlayerInfo>) {
+        // Any bus that responded cleanly is no longer backed off
+        for p in &players {
+            self.unresponsive_until.remove(&p.bus_name);
+        }
         self.bus_players = players;
         if let Some(p) = self
             .bus_players
@@ -210,6 +215,26 @@ impl MprisStore {
             self.last_active_bus = Some(p.bus_name.clone());
         }
         self.rebuild_player_options();
+    }
+
+    /// Returns bus names currently in temporary cooldown after timing out,
+    /// pruning any expired cooldowns so recovered players are re-probed.
+    pub fn active_backoff_buses(&mut self) -> HashSet<String> {
+        let now = Instant::now();
+        self.unresponsive_until.retain(|_, until| *until > now);
+        self.unresponsive_until.keys().cloned().collect()
+    }
+
+    /// Places unresponsive MPRIS bus names (e.g. idle Flatpak services that drop
+    /// `Properties.Get` calls) in a 20-second cooldown so they cannot stall polling.
+    pub fn record_timed_out_buses(&mut self, timed_out: &[String]) {
+        if timed_out.is_empty() {
+            return;
+        }
+        let until = Instant::now() + Duration::from_secs(20);
+        for bus in timed_out {
+            self.unresponsive_until.insert(bus.clone(), until);
+        }
     }
 
     pub fn resolve_for_player_id(&self, player_id: &str) -> MediaTrackState {
@@ -518,126 +543,278 @@ fn owned_val_to_str_list(val: &OwnedValue) -> String {
     }
 }
 
-/// Polls all active MPRIS2 players on the D-Bus session bus using pure-Rust async `zbus`.
-pub async fn poll_all_mpris_players(conn: &Connection) -> Vec<BusPlayerInfo> {
-    let names_msg = match conn
-        .call_method(
+/// Opens a session D-Bus connection with an explicit per-call timeout so an
+/// unresponsive MPRIS service can never stall polling or exhaust dbus-daemon reply slots.
+pub async fn connect_mpris_session() -> Option<Connection> {
+    zbus::connection::Builder::session()
+        .ok()?
+        .method_timeout(Duration::from_millis(500))
+        .build()
+        .await
+        .ok()
+}
+
+/// Polls all active MPRIS2 players on the D-Bus session bus concurrently using pure-Rust
+/// async `zbus` with strict per-player timeouts. Returns `(healthy_players, timed_out_buses)`.
+pub async fn poll_all_mpris_players(
+    conn: &Connection,
+    skip_buses: &HashSet<String>,
+) -> (Vec<BusPlayerInfo>, Vec<String>) {
+    let names_msg = match tokio::time::timeout(
+        Duration::from_millis(600),
+        conn.call_method(
             Some("org.freedesktop.DBus"),
             "/org/freedesktop/DBus",
             Some("org.freedesktop.DBus"),
             "ListNames",
             &(),
-        )
-        .await
+        ),
+    )
+    .await
     {
-        Ok(m) => m,
-        Err(_) => return Vec::new(),
+        Ok(Ok(m)) => m,
+        _ => return (Vec::new(), Vec::new()),
     };
     let names: Vec<String> = names_msg.body().deserialize().unwrap_or_default();
-    let mut out = Vec::new();
-
-    for bus_name in names
+    let mpris_names: Vec<String> = names
         .into_iter()
-        .filter(|n| n.starts_with("org.mpris.MediaPlayer2."))
-    {
-        let short_id = bus_name
-            .trim_start_matches("org.mpris.MediaPlayer2.")
-            .to_string();
+        .filter(|n| n.starts_with("org.mpris.MediaPlayer2.") && !skip_buses.contains(n))
+        .collect();
 
-        let identity = get_dbus_prop_string(conn, &bus_name, "org.mpris.MediaPlayer2", "Identity")
+    if mpris_names.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+
+    let mut join_set = tokio::task::JoinSet::new();
+    for (idx, bus_name) in mpris_names.into_iter().enumerate() {
+        let conn_clone = conn.clone();
+        join_set.spawn(async move {
+            match tokio::time::timeout(
+                Duration::from_millis(900),
+                poll_single_mpris_player(&conn_clone, &bus_name),
+            )
             .await
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| {
-                let first = short_id.split('.').next().unwrap_or(&short_id);
-                let mut c = first.chars();
-                match c.next() {
-                    Some(ch) => format!("{}{}", ch.to_uppercase(), c.as_str()),
-                    None => short_id.clone(),
-                }
-            });
+            {
+                Ok(Ok(info)) => Ok((idx, info)),
+                Ok(Err(timed_out)) => Err((bus_name, timed_out)),
+                Err(_) => Err((bus_name, true)),
+            }
+        });
+    }
 
-        let status = get_dbus_prop_string(
+    let mut indexed_out: Vec<(usize, BusPlayerInfo)> = Vec::new();
+    let mut timed_out_buses: Vec<String> = Vec::new();
+
+    while let Some(res) = join_set.join_next().await {
+        match res {
+            Ok(Ok(pair)) => indexed_out.push(pair),
+            Ok(Err((bus, true))) => timed_out_buses.push(bus),
+            Ok(Err((_, false))) | Err(_) => {}
+        }
+    }
+
+    indexed_out.sort_by_key(|(idx, _)| *idx);
+    let players = indexed_out.into_iter().map(|(_, info)| info).collect();
+    (players, timed_out_buses)
+}
+
+async fn poll_single_mpris_player(
+    conn: &Connection,
+    bus_name: &str,
+) -> Result<BusPlayerInfo, bool> {
+    let short_id = bus_name
+        .trim_start_matches("org.mpris.MediaPlayer2.")
+        .to_string();
+
+    // Fast probe: read Identity with a short timeout; if the player times out here,
+    // abort immediately instead of stalling on additional property calls.
+    let identity = match tokio::time::timeout(
+        Duration::from_millis(400),
+        conn.call_method(
+            Some(bus_name),
+            "/org/mpris/MediaPlayer2",
+            Some("org.freedesktop.DBus.Properties"),
+            "Get",
+            &("org.mpris.MediaPlayer2", "Identity"),
+        ),
+    )
+    .await
+    {
+        Ok(Ok(msg)) => msg
+            .body()
+            .deserialize::<OwnedValue>()
+            .ok()
+            .and_then(|v| owned_val_to_str(&v))
+            .filter(|s| !s.is_empty()),
+        Ok(Err(e)) => {
+            let msg_s = e.to_string().to_ascii_lowercase();
+            if msg_s.contains("timeout") || msg_s.contains("noreply") || msg_s.contains("timed out") {
+                return Err(true);
+            }
+            None
+        }
+        Err(_) => return Err(true),
+    }
+    .unwrap_or_else(|| {
+        let first = short_id.split('.').next().unwrap_or(&short_id);
+        let mut c = first.chars();
+        match c.next() {
+            Some(ch) => format!("{}{}", ch.to_uppercase(), c.as_str()),
+            None => short_id.clone(),
+        }
+    });
+
+    // Fetch PlaybackStatus, Metadata, and Position in a single Properties.GetAll round-trip
+    let mut status = "Stopped".to_string();
+    let mut title = String::new();
+    let mut artist = String::new();
+    let mut album = String::new();
+    let mut art_url = String::new();
+    let mut length_us: i64 = 0;
+    let mut position_us: i64 = 0;
+    let mut got_all = false;
+
+    if let Ok(Ok(props_msg)) = tokio::time::timeout(
+        Duration::from_millis(450),
+        conn.call_method(
+            Some(bus_name),
+            "/org/mpris/MediaPlayer2",
+            Some("org.freedesktop.DBus.Properties"),
+            "GetAll",
+            &("org.mpris.MediaPlayer2.Player",),
+        ),
+    )
+    .await
+    {
+        if let Ok(props) = props_msg
+            .body()
+            .deserialize::<HashMap<String, OwnedValue>>()
+        {
+            got_all = true;
+            if let Some(v) = props.get("PlaybackStatus") {
+                if let Some(s) = owned_val_to_str(v) {
+                    status = s;
+                }
+            }
+            if let Some(v) = props.get("Position") {
+                if let Some(p) = owned_val_to_i64(v) {
+                    position_us = p;
+                }
+            }
+            if let Some(meta_val) = props.get("Metadata") {
+                if let Ok(meta) = HashMap::<String, OwnedValue>::try_from(meta_val.clone()) {
+                    extract_metadata_fields(
+                        &meta,
+                        &mut title,
+                        &mut artist,
+                        &mut album,
+                        &mut art_url,
+                        &mut length_us,
+                    );
+                }
+            }
+        }
+    }
+
+    if !got_all {
+        status = get_dbus_prop_string(
             conn,
-            &bus_name,
+            bus_name,
             "org.mpris.MediaPlayer2.Player",
             "PlaybackStatus",
         )
         .await
         .unwrap_or_else(|| "Stopped".to_string());
 
-        let mut title = String::new();
-        let mut artist = String::new();
-        let mut album = String::new();
-        let mut art_url = String::new();
-        let mut length_us: i64 = 0;
-
-        if let Some(meta) = get_dbus_prop_metadata(conn, &bus_name).await {
-            if let Some(v) = meta.get("xesam:title") {
-                title = owned_val_to_str(v).unwrap_or_default();
-            }
-            if let Some(v) = meta.get("xesam:artist") {
-                artist = owned_val_to_str_list(v);
-            }
-            if let Some(v) = meta.get("xesam:album") {
-                album = owned_val_to_str(v).unwrap_or_default();
-            }
-            if let Some(v) = meta.get("mpris:artUrl") {
-                art_url = normalize_art_url(&owned_val_to_str(v).unwrap_or_default());
-            }
-            if let Some(v) = meta.get("mpris:length") {
-                length_us = owned_val_to_i64(v).unwrap_or(0);
-            }
+        if let Some(meta) = get_dbus_prop_metadata(conn, bus_name).await {
+            extract_metadata_fields(
+                &meta,
+                &mut title,
+                &mut artist,
+                &mut album,
+                &mut art_url,
+                &mut length_us,
+            );
         }
+    }
 
-        let position_us = get_dbus_prop_i64(
+    // Per MPRIS2 spec, players like Spotify & Chromium often omit or freeze Position in GetAll;
+    // explicitly query Position with a tight timeout when active.
+    if status == "Playing" || position_us <= 0 {
+        if let Some(p) = get_dbus_prop_i64(
             conn,
-            &bus_name,
+            bus_name,
             "org.mpris.MediaPlayer2.Player",
             "Position",
         )
         .await
-        .unwrap_or(0);
-
-        let clean_status = if title.is_empty() && artist.is_empty() {
-            title = "No Media Playing".to_string();
-            artist = "TouchPulse".to_string();
-            "Stopped".to_string()
-        } else {
-            status
-        };
-
-        let clean_ident = short_id
-            .split('.')
-            .next()
-            .map(|s| {
-                let mut c = s.chars();
-                match c.next() {
-                    Some(f) => format!("{}{}", f.to_uppercase(), c.as_str()),
-                    None => identity.clone(),
-                }
-            })
-            .unwrap_or_else(|| identity.clone());
-
-        out.push(BusPlayerInfo {
-            bus_name: bus_name.clone(),
-            short_id,
-            identity: identity.clone(),
-            state: MediaTrackState {
-                title,
-                artist,
-                album,
-                art_url,
-                status: clean_status,
-                identity: clean_ident,
-                bus_name: Some(bus_name),
-                position_sec: (position_us.max(0) as f64) / 1_000_000.0,
-                length_sec: (length_us.max(0) as f64) / 1_000_000.0,
-                polled_at: Instant::now(),
-            },
-        });
+        {
+            position_us = p;
+        }
     }
 
-    out
+    let clean_status = if title.is_empty() && artist.is_empty() {
+        title = "No Media Playing".to_string();
+        artist = "TouchPulse".to_string();
+        "Stopped".to_string()
+    } else {
+        status
+    };
+
+    let clean_ident = short_id
+        .split('.')
+        .next()
+        .map(|s| {
+            let mut c = s.chars();
+            match c.next() {
+                Some(f) => format!("{}{}", f.to_uppercase(), c.as_str()),
+                None => identity.clone(),
+            }
+        })
+        .unwrap_or_else(|| identity.clone());
+
+    Ok(BusPlayerInfo {
+        bus_name: bus_name.to_string(),
+        short_id,
+        identity,
+        state: MediaTrackState {
+            title,
+            artist,
+            album,
+            art_url,
+            status: clean_status,
+            identity: clean_ident,
+            bus_name: Some(bus_name.to_string()),
+            position_sec: (position_us.max(0) as f64) / 1_000_000.0,
+            length_sec: (length_us.max(0) as f64) / 1_000_000.0,
+            polled_at: Instant::now(),
+        },
+    })
+}
+
+fn extract_metadata_fields(
+    meta: &HashMap<String, OwnedValue>,
+    title: &mut String,
+    artist: &mut String,
+    album: &mut String,
+    art_url: &mut String,
+    length_us: &mut i64,
+) {
+    if let Some(v) = meta.get("xesam:title") {
+        *title = owned_val_to_str(v).unwrap_or_default();
+    }
+    if let Some(v) = meta.get("xesam:artist") {
+        *artist = owned_val_to_str_list(v);
+    }
+    if let Some(v) = meta.get("xesam:album") {
+        *album = owned_val_to_str(v).unwrap_or_default();
+    }
+    if let Some(v) = meta.get("mpris:artUrl") {
+        *art_url = normalize_art_url(&owned_val_to_str(v).unwrap_or_default());
+    }
+    if let Some(v) = meta.get("mpris:length") {
+        *length_us = owned_val_to_i64(v).unwrap_or(0);
+    }
 }
 
 async fn get_dbus_prop_string(
@@ -646,16 +823,19 @@ async fn get_dbus_prop_string(
     iface: &str,
     prop: &str,
 ) -> Option<String> {
-    let msg = conn
-        .call_method(
+    let msg = tokio::time::timeout(
+        Duration::from_millis(400),
+        conn.call_method(
             Some(dest),
             "/org/mpris/MediaPlayer2",
             Some("org.freedesktop.DBus.Properties"),
             "Get",
             &(iface, prop),
-        )
-        .await
-        .ok()?;
+        ),
+    )
+    .await
+    .ok()?
+    .ok()?;
     let val: OwnedValue = msg.body().deserialize().ok()?;
     owned_val_to_str(&val)
 }
@@ -666,16 +846,19 @@ async fn get_dbus_prop_i64(
     iface: &str,
     prop: &str,
 ) -> Option<i64> {
-    let msg = conn
-        .call_method(
+    let msg = tokio::time::timeout(
+        Duration::from_millis(350),
+        conn.call_method(
             Some(dest),
             "/org/mpris/MediaPlayer2",
             Some("org.freedesktop.DBus.Properties"),
             "Get",
             &(iface, prop),
-        )
-        .await
-        .ok()?;
+        ),
+    )
+    .await
+    .ok()?
+    .ok()?;
     let val: OwnedValue = msg.body().deserialize().ok()?;
     owned_val_to_i64(&val)
 }
@@ -686,16 +869,19 @@ async fn get_dbus_prop_f64(
     iface: &str,
     prop: &str,
 ) -> Option<f64> {
-    let msg = conn
-        .call_method(
+    let msg = tokio::time::timeout(
+        Duration::from_millis(400),
+        conn.call_method(
             Some(dest),
             "/org/mpris/MediaPlayer2",
             Some("org.freedesktop.DBus.Properties"),
             "Get",
             &(iface, prop),
-        )
-        .await
-        .ok()?;
+        ),
+    )
+    .await
+    .ok()?
+    .ok()?;
     let val: OwnedValue = msg.body().deserialize().ok()?;
     match &*val {
         Value::F64(f) => Some(*f),
@@ -707,16 +893,19 @@ async fn get_dbus_prop_metadata(
     conn: &Connection,
     dest: &str,
 ) -> Option<HashMap<String, OwnedValue>> {
-    let msg = conn
-        .call_method(
+    let msg = tokio::time::timeout(
+        Duration::from_millis(450),
+        conn.call_method(
             Some(dest),
             "/org/mpris/MediaPlayer2",
             Some("org.freedesktop.DBus.Properties"),
             "Get",
             &("org.mpris.MediaPlayer2.Player", "Metadata"),
-        )
-        .await
-        .ok()?;
+        ),
+    )
+    .await
+    .ok()?
+    .ok()?;
     let val: OwnedValue = msg.body().deserialize().ok()?;
     HashMap::<String, OwnedValue>::try_from(val).ok()
 }
@@ -868,4 +1057,76 @@ pub fn toggle_system_mute() {
     let _ = Command::new("pactl")
         .args(["set-sink-mute", "@DEFAULT_SINK@", "toggle"])
         .status();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_player(bus: &str, short_id: &str, identity: &str, status: &str, title: &str) -> BusPlayerInfo {
+        BusPlayerInfo {
+            bus_name: bus.to_string(),
+            short_id: short_id.to_string(),
+            identity: identity.to_string(),
+            state: MediaTrackState {
+                title: title.to_string(),
+                artist: "Artist".to_string(),
+                album: "Album".to_string(),
+                art_url: String::new(),
+                status: status.to_string(),
+                identity: identity.to_string(),
+                bus_name: Some(bus.to_string()),
+                position_sec: 12.0,
+                length_sec: 180.0,
+                polled_at: Instant::now(),
+            },
+        }
+    }
+
+    #[test]
+    fn backoff_skips_unresponsive_bus_and_clears_when_recovered() {
+        let mut store = MprisStore::new();
+        let bad_bus = "org.mpris.MediaPlayer2.org.gnome.Showtime".to_string();
+        store.record_timed_out_buses(std::slice::from_ref(&bad_bus));
+        assert!(store.active_backoff_buses().contains(&bad_bus));
+
+        // Once the bus responds again, backoff clears immediately
+        store.update_bus_players(vec![sample_player(
+            &bad_bus,
+            "org.gnome.Showtime",
+            "Showtime",
+            "Paused",
+            "Clip",
+        )]);
+        assert!(!store.active_backoff_buses().contains(&bad_bus));
+    }
+
+    #[test]
+    fn resolve_spotify_prefers_matching_player_and_auto_prefers_playing() {
+        let mut store = MprisStore::new();
+        store.update_bus_players(vec![
+            sample_player(
+                "org.mpris.MediaPlayer2.chromium.instance1",
+                "chromium.instance1",
+                "Chromium",
+                "Paused",
+                "Radio",
+            ),
+            sample_player(
+                "org.mpris.MediaPlayer2.spotify",
+                "spotify",
+                "Spotify",
+                "Playing",
+                "Spiral",
+            ),
+        ]);
+
+        let sp = store.resolve_for_player_id("spotify");
+        assert_eq!(sp.title, "Spiral");
+        assert_eq!(sp.status, "Playing");
+
+        let auto = store.resolve_for_player_id("auto");
+        assert_eq!(auto.title, "Spiral");
+        assert_eq!(auto.bus_name.as_deref(), Some("org.mpris.MediaPlayer2.spotify"));
+    }
 }

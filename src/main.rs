@@ -11,9 +11,9 @@ use config::{
     SlotKey, WidgetKind, ACTION_ID, PLUGIN_ID,
 };
 use data::mpris::{
-    adjust_mpris_volume, adjust_system_volume, fetch_media_art, poll_all_mpris_players,
-    query_system_volume, send_mpris_transport, toggle_mpris_mute, toggle_system_mute,
-    BusPlayerInfo, MprisStore, VisualizerEngine,
+    adjust_mpris_volume, adjust_system_volume, connect_mpris_session, fetch_media_art,
+    poll_all_mpris_players, query_system_volume, send_mpris_transport, toggle_mpris_mute,
+    toggle_system_mute, BusPlayerInfo, MprisStore, VisualizerEngine,
 };
 use data::sysmon::SystemTelemetry;
 use data::weather::{fetch_forecast, search_locations, WeatherCache, WeatherData};
@@ -44,7 +44,11 @@ enum AsyncResult {
         slot_key: SlotKey,
         results: Vec<GeoResult>,
     },
-    MprisPolled(Vec<BusPlayerInfo>),
+    MprisPolled {
+        players: Vec<BusPlayerInfo>,
+        timed_out: Vec<String>,
+        from_periodic: bool,
+    },
     ArtFetched {
         url: String,
         image: Option<image::RgbaImage>,
@@ -211,6 +215,7 @@ struct AppState {
     sysmon: SystemTelemetry,
     weather: WeatherCache,
     mpris: MprisStore,
+    mpris_poll_in_flight: bool,
     fonts: FontStore,
     assets: AssetImageCache,
     http: reqwest::Client,
@@ -302,7 +307,10 @@ impl AppState {
         }
     }
 
-    fn spawn_mpris_poll(&self) {
+    fn spawn_mpris_poll(&mut self) {
+        if self.mpris_poll_in_flight {
+            return;
+        }
         let has_media = self
             .slots
             .values()
@@ -310,18 +318,31 @@ impl AppState {
         if !has_media {
             return;
         }
+        self.mpris_poll_in_flight = true;
+        let skip_buses = self.mpris.active_backoff_buses();
         let conn_opt = self.dbus.clone();
         let tx = self.async_tx.clone();
         tokio::spawn(async move {
             let conn = match conn_opt {
                 Some(c) => c,
-                None => match Connection::session().await {
-                    Ok(c) => c,
-                    Err(_) => return,
+                None => match connect_mpris_session().await {
+                    Some(c) => c,
+                    None => {
+                        let _ = tx.send(AsyncResult::MprisPolled {
+                            players: Vec::new(),
+                            timed_out: Vec::new(),
+                            from_periodic: true,
+                        });
+                        return;
+                    }
                 },
             };
-            let players = poll_all_mpris_players(&conn).await;
-            let _ = tx.send(AsyncResult::MprisPolled(players));
+            let (players, timed_out) = poll_all_mpris_players(&conn, &skip_buses).await;
+            let _ = tx.send(AsyncResult::MprisPolled {
+                players,
+                timed_out,
+                from_periodic: true,
+            });
         });
     }
 
@@ -463,20 +484,26 @@ impl AppState {
                 }
                 InputAction::MediaTransport { player_id, cmd } => {
                     if let Some(bus_name) = self.mpris.resolve_bus_name(&player_id) {
+                        let skip_buses = self.mpris.active_backoff_buses();
                         let conn_opt = self.dbus.clone();
                         let tx = self.async_tx.clone();
                         tokio::spawn(async move {
                             let conn = match conn_opt {
                                 Some(c) => c,
-                                None => match Connection::session().await {
-                                    Ok(c) => c,
-                                    Err(_) => return,
+                                None => match connect_mpris_session().await {
+                                    Some(c) => c,
+                                    None => return,
                                 },
                             };
                             send_mpris_transport(&conn, &bus_name, cmd).await;
                             tokio::time::sleep(Duration::from_millis(120)).await;
-                            let players = poll_all_mpris_players(&conn).await;
-                            let _ = tx.send(AsyncResult::MprisPolled(players));
+                            let (players, timed_out) =
+                                poll_all_mpris_players(&conn, &skip_buses).await;
+                            let _ = tx.send(AsyncResult::MprisPolled {
+                                players,
+                                timed_out,
+                                from_periodic: false,
+                            });
                         });
                     }
                 }
@@ -518,9 +545,9 @@ impl AppState {
                         tokio::spawn(async move {
                             let conn = match conn_opt {
                                 Some(c) => c,
-                                None => match Connection::session().await {
-                                    Ok(c) => c,
-                                    Err(_) => return,
+                                None => match connect_mpris_session().await {
+                                    Some(c) => c,
+                                    None => return,
                                 },
                             };
                             if let Some(pct) = adjust_mpris_volume(&conn, &bus_name, delta_pct).await
@@ -564,9 +591,9 @@ impl AppState {
                         tokio::spawn(async move {
                             let conn = match conn_opt {
                                 Some(c) => c,
-                                None => match Connection::session().await {
-                                    Ok(c) => c,
-                                    Err(_) => return,
+                                None => match connect_mpris_session().await {
+                                    Some(c) => c,
+                                    None => return,
                                 },
                             };
                             if let Some((pct, muted, next_saved)) =
@@ -887,7 +914,15 @@ impl AppState {
                 self.emit_config_rows_for(&slot);
                 self.render_slot(&slot, true, false);
             }
-            AsyncResult::MprisPolled(players) => {
+            AsyncResult::MprisPolled {
+                players,
+                timed_out,
+                from_periodic,
+            } => {
+                if from_periodic {
+                    self.mpris_poll_in_flight = false;
+                }
+                self.mpris.record_timed_out_buses(&timed_out);
                 let prev_count = self.mpris.available_players.len();
                 self.mpris.update_bus_players(players);
                 self.queue_missing_media_art();
@@ -1186,7 +1221,7 @@ async fn main() {
         .unwrap_or([145, 70, 255, 255]);
 
     let (async_tx, mut async_rx) = mpsc::unbounded_channel::<AsyncResult>();
-    let dbus = Connection::session().await.ok();
+    let dbus = connect_mpris_session().await;
     let global = GlobalSettings::load(&data_dir);
     let mut anim_interval_ms = global.frame_interval_ms();
 
@@ -1202,6 +1237,7 @@ async fn main() {
         sysmon: SystemTelemetry::new(),
         weather: WeatherCache::default(),
         mpris: MprisStore::new(),
+        mpris_poll_in_flight: false,
         fonts: FontStore::new(),
         http: reqwest::Client::new(),
         dbus,

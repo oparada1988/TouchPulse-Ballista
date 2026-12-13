@@ -447,7 +447,10 @@ impl DashboardConfig {
     pub fn from_raw(mut raw: HashMap<String, Value>) -> (Self, bool) {
         // Ignore legacy custom wallpaper setting — Ballista manages Touch Strip wallpapers natively
         raw.remove("custom_bg_path");
-        if raw.is_empty() {
+        let has_dashboard_keys = raw
+            .keys()
+            .any(|k| k.starts_with("sec_") || k.starts_with("general_"));
+        if !has_dashboard_keys {
             (Self { raw: default_preset() }, true)
         } else {
             (Self { raw }, false)
@@ -2583,6 +2586,16 @@ mod tests {
         assert_eq!(SectionId::SecA.dial_indices(6), vec![0, 1]);
         assert_eq!(SectionId::SecB.dial_indices(6), vec![2, 3]);
         assert_eq!(SectionId::SecC.dial_indices(6), vec![4, 5]);
+    }
+
+    #[test]
+    fn default_preset_applies_when_only_host_metadata_keys_present() {
+        let mut raw = HashMap::new();
+        raw.insert("icon_name".into(), json!("view-dual-symbolic"));
+        let (cfg, applied) = DashboardConfig::from_raw(raw);
+        assert!(applied);
+        assert!(cfg.has_widget(WidgetKind::Media));
+        assert!(cfg.show_section_separators());
     }
 
     #[test]
