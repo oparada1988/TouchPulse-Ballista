@@ -1195,6 +1195,9 @@ fn generate_preview_assets(plugin_dir: &Path) {
     let alt_path = out_dir.join("preview_alt_widgets_800x100.png");
     let _ = comp.save(&alt_path);
     eprintln!("Generated {}", alt_path.display());
+
+    // 3. Generate the three 1920x1080 (16:9) Ballista Market showcase screenshots
+    crate::render::showcase::generate_store_showcase_slides(plugin_dir);
 }
 
 #[tokio::main]

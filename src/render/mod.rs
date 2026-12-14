@@ -1,5 +1,6 @@
 pub mod draw;
 pub mod fonts;
+pub mod showcase;
 pub mod widgets;
 
 use crate::config::{Rect, SectionId, SlotKey, SubSlot};
